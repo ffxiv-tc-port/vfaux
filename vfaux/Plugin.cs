@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Linq;
+using System.Runtime.InteropServices;
 using Dalamud.Game.Addon.Lifecycle;
 using Dalamud.Game.Addon.Lifecycle.AddonArgTypes;
 using Dalamud.Game.Command;
@@ -50,9 +51,13 @@ public sealed class Plugin : IDalamudPlugin
     public ICommandManager CommandManager { get; init; }
     public IAddonLifecycle AddonLifecycle { get; init; }
     public INotificationManager NotificationManager { get; init; }
+    public IGameGui GameGui { get; init; }
+    public IFramework Framework { get; init; }
 
     private BoardState _board = new();
     private Solver _solver = new();
+    private readonly Configuration _config;
+    private readonly Action _openConfigUi;
 
     private const int TileCount = BoardState.Width * BoardState.Height;
 
@@ -64,10 +69,23 @@ public sealed class Plugin : IDalamudPlugin
     private bool _loggedInconsistent;
     private bool _loggedBoardNotFound;
 
+    // 盤面快取：讀到的 36 格與求解策略都和上次一樣就沿用上次的解，只重套顏色。
+    private readonly BoardState.Tile[] _scratchTiles = new BoardState.Tile[TileCount];
+    private BoardState.Tile[]? _lastTiles;
+    private bool _lastFindSwordsFirst;
+    private int[] _lastSolution = new int[TileCount];
+    private int _lastBestScore = -1;
+    private bool _boardRecognized;
+
+    // 沒有提示（找不到盤面或認不得圖樣）要連續這麼久才通知，避開開窗頭幾幀還沒讀到盤面的情況。
+    private const long NoHintNotifyDelayMs = 1000;
+    private long _noHintSince = -1;
+    private bool _notifiedNoHint;
+
     public WindowSystem WindowSystem = new("vfaux");
     private PluginWindow _wnd;
 
-    public Plugin(IDalamudPluginInterface dalamud, ICommandManager commmandManager, IPluginLog log, INotificationManager notificationManager, IAddonLifecycle addonLifecycle)
+    public Plugin(IDalamudPluginInterface dalamud, ICommandManager commmandManager, IPluginLog log, INotificationManager notificationManager, IAddonLifecycle addonLifecycle, IGameGui gameGui, IFramework framework)
     {
         Log = log;
 
@@ -79,8 +97,13 @@ public sealed class Plugin : IDalamudPlugin
         CommandManager = commmandManager;
         NotificationManager = notificationManager;
         AddonLifecycle = addonLifecycle;
+        GameGui = gameGui;
+        Framework = framework;
 
-        _wnd = new(_board, _solver);
+        _config = dalamud.GetPluginConfig() as Configuration ?? new Configuration();
+        _solver.FindSwordsFirst = _config.FindSwordsFirst;
+
+        _wnd = new(_board, _solver, SaveSolverStrategy);
         WindowSystem.AddWindow(_wnd);
         CommandManager.AddHandler("/vfaux",
             new CommandInfo((_, _) => _wnd.IsOpen = true) { HelpMessage = "Show plugin window".Loc() });
@@ -88,7 +111,8 @@ public sealed class Plugin : IDalamudPlugin
         AddonLifecycle.RegisterListener(AddonEvent.PostSetup, "WeeklyPuzzle", OnPuzzleSetup);
         AddonLifecycle.RegisterListener(AddonEvent.PreDraw, "WeeklyPuzzle", SyncWithGameState);
         DalamudPluginInterface.UiBuilder.Draw += WindowSystem.Draw;
-        DalamudPluginInterface.UiBuilder.OpenConfigUi += () => _wnd.IsOpen = true;
+        _openConfigUi = () => _wnd.IsOpen = true;
+        DalamudPluginInterface.UiBuilder.OpenConfigUi += _openConfigUi;
         DalamudPluginInterface.ActivePluginsChanged += OnActivePluginsChanged;
 
         if (DalamudPluginInterface.InstalledPlugins.Any((plugin) => plugin.InternalName == "FauxHollowsSolver" && plugin.IsLoaded))
@@ -101,7 +125,30 @@ public sealed class Plugin : IDalamudPlugin
         AddonLifecycle.UnregisterListener(SyncWithGameState);
         AddonLifecycle.UnregisterListener(OnPuzzleSetup);
         CommandManager.RemoveHandler("/vfaux");
+        DalamudPluginInterface.UiBuilder.Draw -= WindowSystem.Draw;
+        DalamudPluginInterface.UiBuilder.OpenConfigUi -= _openConfigUi;
         WindowSystem.RemoveAllWindows();
+
+        // 卸載時把染過的格子顏色歸零；只在框架執行緒、且不是遊戲關閉中才碰視窗節點。
+        if (Framework.IsInFrameworkUpdateThread && !Framework.IsFrameworkUnloading)
+            ClearAddonColors();
+    }
+
+    private void SaveSolverStrategy()
+    {
+        _config.FindSwordsFirst = _solver.FindSwordsFirst;
+        DalamudPluginInterface.SavePluginConfig(_config);
+    }
+
+    private unsafe void ClearAddonColors()
+    {
+        var addon = GameGui.GetAddonByName("WeeklyPuzzle");
+        if (addon.IsNull || !addon.IsReady)
+            return;
+
+        Span<nint> buttons = stackalloc nint[TileCount];
+        if (FindTileButtons((AtkUnitBase*)addon.Address, buttons))
+            UpdateAddonColors(buttons, new int[TileCount], -1);
     }
 
     private void OnActivePluginsChanged(IActivePluginsChangedEventArgs args)
@@ -125,6 +172,9 @@ public sealed class Plugin : IDalamudPlugin
         _loggedUnknownTile = false;
         _loggedInconsistent = false;
         _loggedBoardNotFound = false;
+        _lastTiles = null;
+        _noHintSince = -1;
+        _notifiedNoHint = false;
     }
 
     private unsafe void SyncWithGameState(AddonEvent type, AddonArgs args)
@@ -139,25 +189,64 @@ public sealed class Plugin : IDalamudPlugin
                 _loggedBoardNotFound = true;
                 Log?.Information("幻巧拼圖：找不到 36 格盤面按鈕或版面不符（可能是遊戲改版），這次開啟視窗不讀盤面、不上色。");
             }
+            _lastTiles = null;
+            TrackNoHint(true);
             return;
         }
 
-        var tileState = ReadTileStateFromAddon(buttons);
-        if (!_board.Update(tileState) && !_loggedInconsistent)
+        ReadTileStateFromAddon(buttons, _scratchTiles);
+        if (_lastTiles == null || _lastFindSwordsFirst != _solver.FindSwordsFirst
+            || !MemoryMarshal.Cast<BoardState.Tile, int>(_scratchTiles.AsSpan()).SequenceEqual(MemoryMarshal.Cast<BoardState.Tile, int>(_lastTiles.AsSpan())))
         {
-            _loggedInconsistent = true;
-            Log?.Error($"Inconsistent tile pattern: first inconsistent tile #{_board.InconsistentAt} = {tileState[_board.InconsistentAt]} (logged once per puzzle window)");
+            // BoardState 會留著傳進去的陣列，所以給它一份複本，暫存陣列下一幀照常重用。
+            var tiles = (BoardState.Tile[])_scratchTiles.Clone();
+            if (!_board.Update(tiles) && !_loggedInconsistent)
+            {
+                _loggedInconsistent = true;
+                Log?.Error($"Inconsistent tile pattern: first inconsistent tile #{_board.InconsistentAt} = {tiles[_board.InconsistentAt]} (logged once per puzzle window)");
+            }
+            _lastSolution = _solver.Solve(_board);
+            _lastBestScore = _lastSolution.Max();
+            if (_lastBestScore == 0)
+                _lastBestScore = -1;
+            _boardRecognized = _solver.MatchingSheet(_board) != null;
+            _lastTiles = tiles;
+            _lastFindSwordsFirst = _solver.FindSwordsFirst;
         }
-        var solution = _solver.Solve(_board);
-        var bestScore = solution.Max();
-        if (bestScore == 0)
-            bestScore = -1;
-        UpdateAddonColors(buttons, solution, bestScore);
+
+        TrackNoHint(!_boardRecognized);
+        UpdateAddonColors(buttons, _lastSolution, _lastBestScore);
     }
 
-    private unsafe BoardState.Tile[] ReadTileStateFromAddon(ReadOnlySpan<nint> buttons)
+    private void TrackNoHint(bool noHint)
     {
-        var result = new BoardState.Tile[TileCount];
+        if (!noHint)
+        {
+            _noHintSince = -1;
+            return;
+        }
+
+        var now = Environment.TickCount64;
+        if (_noHintSince < 0)
+        {
+            _noHintSince = now;
+            return;
+        }
+
+        if (_notifiedNoHint || now - _noHintSince < NoHintNotifyDelayMs)
+            return;
+
+        _notifiedNoHint = true;
+        NotificationManager.AddNotification(new()
+        {
+            Title = "Easier Faux Hollows",
+            Content = "This board is not recognized, so no hints are shown".Loc(),
+            Type = Dalamud.Interface.ImGuiNotification.NotificationType.Warning
+        });
+    }
+
+    private unsafe void ReadTileStateFromAddon(ReadOnlySpan<nint> buttons, BoardState.Tile[] result)
+    {
         var unknownCount = 0;
         var firstUnknown = -1;
         ushort firstBg = 0, firstIcon = 0;
@@ -229,7 +318,6 @@ public sealed class Plugin : IDalamudPlugin
             _loggedUnknownTile = true;
             Log?.Error($"Unexpected tile state at {firstUnknown % BoardState.Width}x{firstUnknown / BoardState.Width}: bg={firstBg}, icon={firstIcon} ({unknownCount} unknown tiles; logged once per puzzle window)");
         }
-        return result;
     }
 
     private unsafe void UpdateAddonColors(ReadOnlySpan<nint> buttons, int[] solution, int bestScore)
