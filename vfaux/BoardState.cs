@@ -44,9 +44,18 @@ public class BoardState
     public bool SwordsHorizontal = false;
     public int BoxChestTL = -1;
 
+    // 上次 Update 回 false 時第一個對不上的格子索引；成功時是 -1。記錄由呼叫端決定（每幀路徑要節流）。
+    public int InconsistentAt = -1;
+
+    // 種類遮罩不含旋轉位元：先拿掉旋轉再分類，旋轉只拿來算方向。
+    private const Tile SwordsKinds = Tile.Swords & ~Tile.RotatedEither;
+    private const Tile BoxChestKinds = Tile.BoxChest & ~Tile.RotatedEither;
+
+    public static bool IsSwordsOrBoxChest(Tile t) => (t & (SwordsKinds | BoxChestKinds)) != 0;
+
     public bool Update(Tile[] tiles)
     {
-        var data = AnalyzeBoard(tiles);
+        var data = AnalyzeBoard(tiles, out InconsistentAt);
         if (data != null)
         {
             Tiles = tiles;
@@ -55,7 +64,6 @@ public class BoardState
         }
         else
         {
-            Plugin.Log?.Error($"Inconsistent tile pattern: {string.Join(',', tiles)}");
             Array.Fill(Tiles, Tile.Unknown);
             Blockers.Reset();
             SwordsTL = -1;
@@ -65,8 +73,9 @@ public class BoardState
         }
     }
 
-    private static (BitMask blockers, int swordsTL, bool swordsHoriz, int boxChestTL)? AnalyzeBoard(Tile[] tiles)
+    private static (BitMask blockers, int swordsTL, bool swordsHoriz, int boxChestTL)? AnalyzeBoard(Tile[] tiles, out int inconsistentAt)
     {
+        inconsistentAt = -1;
         BitMask blockers = new();
         int swordsTL = -1;
         bool swordsHoriz = false;
@@ -78,20 +87,26 @@ public class BoardState
             {
                 blockers.Set(i);
             }
-            else if ((t & Tile.Swords) != 0)
+            else if ((t & SwordsKinds) != 0)
             {
                 var tl = i - TLOffsetSwords(t);
                 bool horiz = (t & Tile.RotatedEither) != 0;
                 if (tl > i || swordsTL != -1 && (swordsTL != tl || swordsHoriz != horiz))
+                {
+                    inconsistentAt = i;
                     return null;
+                }
                 swordsTL = tl;
                 swordsHoriz = horiz;
             }
-            else if ((t & Tile.BoxChest) != 0)
+            else if ((t & BoxChestKinds) != 0)
             {
                 var tl = i - TLOffsetBoxChest(t);
                 if (tl > i || boxChestTL != -1 && boxChestTL != tl)
+                {
+                    inconsistentAt = i;
                     return null;
+                }
                 boxChestTL = tl;
             }
         }

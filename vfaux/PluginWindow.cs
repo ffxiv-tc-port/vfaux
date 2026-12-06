@@ -191,7 +191,14 @@ internal class PluginWindow : Window
         if (_simSheet != null)
             foreach (var b in _simSheet.Blockers.SetBits())
                 tiles[b] = BoardState.Tile.Blocked;
-        _simBoard.Update(tiles);
+        UpdateSimBoard(tiles);
+    }
+
+    // 除錯盤面只在點擊時更新（不是每幀路徑），對不上就照舊每次記一行。
+    private void UpdateSimBoard(BoardState.Tile[] tiles)
+    {
+        if (!_simBoard.Update(tiles))
+            Plugin.Log?.Error($"Inconsistent tile pattern: {string.Join(',', tiles)}");
     }
 
     private void SimBoardOpen(int x, int y)
@@ -245,6 +252,6 @@ internal class PluginWindow : Window
         }
         var tiles = (BoardState.Tile[])_simBoard.Tiles.Clone();
         tiles[index] = tile;
-        _simBoard.Update(tiles);
+        UpdateSimBoard(tiles);
     }
 }
