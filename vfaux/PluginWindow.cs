@@ -1,4 +1,5 @@
-﻿using Dalamud.Interface.Windowing;
+﻿using Dalamud.Interface.Utility;
+using Dalamud.Interface.Windowing;
 using Dalamud.Bindings.ImGui;
 using System;
 using System.Linq;
@@ -15,32 +16,45 @@ internal class PluginWindow : Window
     private Patterns.Cell? _simCell;
     private int _simFox = -1;
     private Solver _solver;
+    private readonly Action _onStrategyChanged;
 
+    // 以 16px 字級為準的像素值；實際大小在 Draw 裡乘上 _uiScale（字級／16）。
     private const int BoardSize = 150;
     private const int CellSize = 20;
+    private const int TileButtonWidth = 100;
+    private float _uiScale = 1;
 
-    public PluginWindow(BoardState gameBoard, Solver solver) : base("Easier Faux Hollows")
+    public PluginWindow(BoardState gameBoard, Solver solver, Action onStrategyChanged) : base("Easier Faux Hollows")
     {
-        Size = new Vector2(1200, 1000);
         SizeCondition = ImGuiCond.Once;
         _gameBoard = gameBoard;
         _solver = solver;
+        _onStrategyChanged = onStrategyChanged;
+    }
+
+    public override void PreDraw()
+    {
+        // Window 繪製前會再乘一次 GlobalScale，GetFontSize() 已含 GlobalScale ⇒ 先除回去。
+        Size = new Vector2(1200, 1000) * (ImGui.GetFontSize() / 16f / ImGuiHelpers.GlobalScale);
+        base.PreDraw();
     }
 
     public override void Draw()
     {
-        ImGui.Checkbox("Solver strategy: always find swords first", ref _solver.FindSwordsFirst);
+        _uiScale = ImGui.GetFontSize() / 16f;
+        if (ImGui.Checkbox("Solver strategy: always find swords first".Loc(), ref _solver.FindSwordsFirst))
+            _onStrategyChanged();
 
         if (ImGui.BeginTabBar("Tabs"))
         {
-            if (ImGui.BeginTabItem("Current game board"))
+            if (ImGui.BeginTabItem("Current game board".Loc() + "###CurrentBoard"))
             {
                 DrawBoardTab(_gameBoard, false);
                 ImGui.EndTabItem();
             }
-            if (ImGui.BeginTabItem("Debug board"))
+            if (ImGui.BeginTabItem("Debug board".Loc() + "###DebugBoard"))
             {
-                if (ImGui.Button("Randomize!"))
+                if (ImGui.Button("Randomize!".Loc()))
                 {
                     var rng = new Random();
                     _simSheet = _solver.PatternDB.KnownPatterns[rng.Next(_solver.PatternDB.KnownPatterns.Count)];
@@ -50,7 +64,7 @@ internal class PluginWindow : Window
                     SimBoardReset();
                 }
                 ImGui.SameLine();
-                if (ImGui.Button("Reset tiles"))
+                if (ImGui.Button("Reset tiles".Loc()))
                 {
                     SimBoardReset();
                 }
@@ -76,11 +90,11 @@ internal class PluginWindow : Window
         var sheet = _solver.MatchingSheet(board);
         if (sheet == null)
         {
-            ImGui.TextUnformatted("Pattern not found!");
+            ImGui.TextUnformatted("Pattern not found!".Loc());
         }
         else
         {
-            ImGui.TextUnformatted($"Current pattern: {_solver.PatternDB.KnownPatterns.IndexOf(sheet)}");
+            ImGui.TextUnformatted("Current pattern: ??".Loc(_solver.PatternDB.KnownPatterns.IndexOf(sheet)));
             DrawSheet(sheet, board);
         }
     }
@@ -97,7 +111,7 @@ internal class PluginWindow : Window
             for (int x = 0; x < BoardState.Width; ++x)
             {
                 var t = solution[tileIndex];
-                if (ImGui.Button($"{board.Tiles[tileIndex]} ({t}{(t == bestScore ? "*" : "")})###{x}x{y}", new(100, 0)) && interactable)
+                if (ImGui.Button($"{board.Tiles[tileIndex]} ({t}{(t == bestScore ? "*" : "")})###{x}x{y}", new(TileButtonWidth * _uiScale, 0)) && interactable)
                 {
                     SimBoardOpen(x, y);
                 }
@@ -149,9 +163,9 @@ internal class PluginWindow : Window
                     _simFox = _simCell.Foxes.SetBits().Skip(new Random().Next(_simCell.Foxes.NumSetBits())).FirstOrDefault(-1);
                     SimBoardReset();
                 }
-                cursor.X += BoardSize;
+                cursor.X += BoardSize * _uiScale;
             }
-            cursor.Y += BoardSize;
+            cursor.Y += BoardSize * _uiScale;
             cursor.X = rowX;
         }
 
@@ -163,20 +177,21 @@ internal class PluginWindow : Window
     private bool DrawBoard(Vector2 cursor, uint[] colors, uint borderColor)
     {
         var dl = ImGui.GetWindowDrawList();
+        var cellSize = CellSize * _uiScale;
         for (int y = 0; y < BoardState.Height; ++y)
         {
             for (int x = 0; x < BoardState.Width; ++x)
             {
-                var ctl = cursor + CellSize * new Vector2(x, y);
-                dl.AddRectFilled(ctl, ctl + new Vector2(CellSize), colors[BoardState.Width * y + x]);
+                var ctl = cursor + cellSize * new Vector2(x, y);
+                dl.AddRectFilled(ctl, ctl + new Vector2(cellSize), colors[BoardState.Width * y + x]);
             }
         }
         for (int x = 1; x < BoardState.Width; ++x)
         {
-            dl.AddRect(cursor + new Vector2(CellSize * x, 0), cursor + new Vector2(CellSize * x, CellSize * BoardState.Width), borderColor, 0, ImDrawFlags.None, 1);
-            dl.AddRect(cursor + new Vector2(0, CellSize * x), cursor + new Vector2(CellSize * BoardState.Width, CellSize * x), borderColor, 0, ImDrawFlags.None, 1);
+            dl.AddRect(cursor + new Vector2(cellSize * x, 0), cursor + new Vector2(cellSize * x, cellSize * BoardState.Width), borderColor, 0, ImDrawFlags.None, 1);
+            dl.AddRect(cursor + new Vector2(0, cellSize * x), cursor + new Vector2(cellSize * BoardState.Width, cellSize * x), borderColor, 0, ImDrawFlags.None, 1);
         }
-        var br = cursor + new Vector2(CellSize * BoardState.Width);
+        var br = cursor + new Vector2(cellSize * BoardState.Width);
         dl.AddRect(cursor, br, borderColor, 0, ImDrawFlags.None, 2); // border
 
         return ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left) && ImGui.IsMouseHoveringRect(cursor, br);
@@ -191,7 +206,14 @@ internal class PluginWindow : Window
         if (_simSheet != null)
             foreach (var b in _simSheet.Blockers.SetBits())
                 tiles[b] = BoardState.Tile.Blocked;
-        _simBoard.Update(tiles);
+        UpdateSimBoard(tiles);
+    }
+
+    // 除錯盤面只在點擊時更新（不是每幀路徑），對不上就照舊每次記一行。
+    private void UpdateSimBoard(BoardState.Tile[] tiles)
+    {
+        if (!_simBoard.Update(tiles))
+            Plugin.Log?.Error($"Inconsistent tile pattern: {string.Join(',', tiles)}");
     }
 
     private void SimBoardOpen(int x, int y)
@@ -245,6 +267,6 @@ internal class PluginWindow : Window
         }
         var tiles = (BoardState.Tile[])_simBoard.Tiles.Clone();
         tiles[index] = tile;
-        _simBoard.Update(tiles);
+        UpdateSimBoard(tiles);
     }
 }
